@@ -2,3 +2,6 @@
 .android-sdk/
 local.properties
 **/build/
+
+.release-signing/
+.kotlin/
