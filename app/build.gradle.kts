@@ -1,3 +1,5 @@
+import java.security.MessageDigest
+
 plugins {
     id("com.android.application") version "8.9.2"
     id("org.jetbrains.kotlin.android") version "2.1.20"
@@ -13,8 +15,8 @@ android {
         applicationId = "ua.phonewebsite"
         minSdk = 33
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.0.1"
+        versionCode = 2
+        versionName = "0.0.2"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -55,6 +57,22 @@ val extractNgrok by tasks.registering(Sync::class) {
         into("arm64-v8a")
     }
     into(nativeOutput)
+}
+// Temporary compatibility fix for the pinned ARM64 SDK. Its JNI_OnLoad only
+// installs the panic hook and reports JNI 1.8, which Android ART rejects.
+extractNgrok.configure {
+    doLast {
+        val library = nativeOutput.get().file("arm64-v8a/libngrok_java.so").asFile
+        val binary = library.readBytes()
+        val digest = MessageDigest.getInstance("SHA-256").digest(binary)
+            .joinToString("") { "%02x".format(it) }
+        check(digest == "fe2fdaf8b5e6b87aeea72435c7445f6b046e865aecd69ababa51ca8cbda84f39") {
+            "Unexpected ngrok binary. Recheck Android JNI compatibility before updating the SDK."
+        }
+        // JNI_OnLoad: mov w0, #8 becomes mov w0, #6, preserving the high word 0x0001.
+        byteArrayOf(0xc0.toByte(), 0x00, 0x80.toByte(), 0x52).copyInto(binary, 0x2ed51c)
+        library.writeBytes(binary)
+    }
 }
 val androidNgrokJar by tasks.registering(Jar::class) {
     archiveFileName.set("ngrok-native-android.jar")
