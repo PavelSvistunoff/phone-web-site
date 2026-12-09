@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -14,6 +15,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -22,15 +24,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import java.io.File
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
-internal fun Editor(store: SiteStore, draft: Draft, edit: (Draft) -> Unit) {
+internal fun Editor(store: SiteStore, draft: Draft, edit: (Draft) -> Unit, attachPhoto: (ImageTarget, String) -> Boolean) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var index by remember { mutableIntStateOf(0) }
+    var index by rememberSaveable { mutableIntStateOf(0) }
     var gallery by remember { mutableStateOf(false) }
     var preview by remember { mutableStateOf<Design?>(null) }
     var wide by remember { mutableStateOf(false) }
@@ -39,38 +43,46 @@ internal fun Editor(store: SiteStore, draft: Draft, edit: (Draft) -> Unit) {
     val page = draft.pages[selected]
     fun savePage(updated: Page) = edit(draft.copy(pages = draft.pages.toMutableList().apply { set(selected, updated) }))
     fun blocks(updated: List<Block>) = savePage(page.copy(blocks = updated))
-    val currentDraft by rememberUpdatedState(draft)
-    var imageTarget by remember { mutableStateOf<ImageTarget?>(null) }
+    var targetPage by rememberSaveable { mutableStateOf<String?>(null) }
+    var targetBlock by rememberSaveable { mutableStateOf<String?>(null) }
+    var targetImage by rememberSaveable { mutableStateOf<String?>(null) }
+    fun pick(pageId: String, blockId: String, previous: String? = null) {
+        targetPage = pageId
+        targetBlock = blockId
+        targetImage = previous
+    }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        val (pageId, position, replace) = imageTarget ?: return@rememberLauncherForActivityResult
-        val targetBlock = currentDraft.pages.firstOrNull { it.id == pageId }?.blocks?.getOrNull(position)
-            ?: return@rememberLauncherForActivityResult
-        if (uri == null) return@rememberLauncherForActivityResult
+        val target = targetPage?.let { pageId ->
+            targetBlock?.let { blockId -> ImageTarget(pageId, blockId, targetImage) }
+        }
+        targetPage = null
+        targetBlock = null
+        targetImage = null
+        if (uri == null || target == null) return@rememberLauncherForActivityResult
         scope.launch {
+            val file = File(store.media, "${UUID.randomUUID()}.png")
+            var retained = false
             try {
-                val name = withContext(Dispatchers.IO) {
+                withContext(Dispatchers.IO) {
                     val bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createSource(context.contentResolver, uri)) { decoder, info, _ ->
                         val scale = maxOf(1.0, maxOf(info.size.width, info.size.height) / 1600.0)
                         decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                         decoder.setTargetSize(maxOf(1, (info.size.width / scale).toInt()), maxOf(1, (info.size.height / scale).toInt()))
                     }
-                    val filename = "${UUID.randomUUID()}.png"
-                    File(store.media, filename).outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
-                    filename
+                    try {
+                        file.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+                    } finally {
+                        bitmap.recycle()
+                    }
                 }
-                val latest = currentDraft
-                edit(latest.copy(pages = latest.pages.map { item ->
-                    if (item.id != pageId || item.blocks.getOrNull(position) != targetBlock) item
-                    else item.copy(blocks = item.blocks.mapIndexed { i, block ->
-                        if (i != position) block else block.copy(images = when {
-                            block.kind == Kind.Photo -> listOf(name)
-                            replace != null -> block.images.map { if (it == replace) name else it }
-                            else -> block.images + name
-                        })
-                    })
-                }))
-            } catch (_: java.io.IOException) {
+                retained = attachPhoto(target, file.name)
+                errorMessage = if (retained) "" else "Блок або фото вже видалено"
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
                 errorMessage = "Не вдалося імпортувати зображення"
+            } finally {
+                if (!retained) withContext(NonCancellable + Dispatchers.IO) { file.delete() }
             }
         }
     }
@@ -118,19 +130,19 @@ internal fun Editor(store: SiteStore, draft: Draft, edit: (Draft) -> Unit) {
                     } else null)
                 if (block.kind == Kind.Link) OutlinedTextField(block.url, { update(block.copy(url = it)) }, label = { Text("URL") })
                 if (block.kind == Kind.Photo || block.kind == Kind.Gallery) {
-                    block.images.forEach { image ->
+                    block.images.filter(::isMediaName).forEach { image ->
                         EditablePhoto(File(store.media, image), block.text) {
-                            imageTarget = ImageTarget(page.id, i, image)
+                            pick(page.id, block.id, image)
                             picker.launch("image/*")
                         }
                         TextButton({ update(block.copy(images = block.images - image)) }) { Text("Видалити фото") }
                     }
-                    TextButton({ imageTarget = ImageTarget(page.id, i); picker.launch("image/*") }) { Text("Вибрати фото") }
+                    TextButton({ pick(page.id, block.id); picker.launch("image/*") }) { Text("Вибрати фото") }
                 }
                 Row {
                     TextButton({ blocks(page.blocks.moved(i, -1)) }, enabled = i > 0) { Text("↑") }
                     TextButton({ blocks(page.blocks.moved(i, 1)) }, enabled = i < page.blocks.lastIndex) { Text("↓") }
-                    TextButton({ blocks(page.blocks.toMutableList().apply { add(i + 1, block) }) }) { Text("Копія") }
+                    TextButton({ blocks(page.blocks.toMutableList().apply { add(i + 1, block.duplicate()) }) }) { Text("Копія") }
                     TextButton({ blocks(page.blocks.toMutableList().apply { removeAt(i) }) }) { Text("Видалити") }
                 }
             }
@@ -181,8 +193,6 @@ internal fun Editor(store: SiteStore, draft: Draft, edit: (Draft) -> Unit) {
     }
 }
 
-private data class ImageTarget(val pageId: String, val position: Int, val replace: String? = null)
-
 @Composable
 private fun EditablePhoto(file: File, description: String, replace: () -> Unit) {
     val bitmap by produceState<Bitmap?>(null, file) {
@@ -196,20 +206,34 @@ private fun EditablePhoto(file: File, description: String, replace: () -> Unit) 
 
 @Composable
 private fun Preview(store: SiteStore, draft: Draft, page: Page, wide: Boolean) {
-    val html = SiteHtml.render(draft, page, "", preview = true)
+    val origin = "https://preview.invalid/"
+    val html = SiteHtml.render(draft, page, "${origin}media/", preview = true)
     AndroidView(factory = { context ->
         WebView(context).apply {
-            settings.allowFileAccess = true
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
             settings.javaScriptEnabled = false
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
+                override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse {
+                    val url = request.url
+                    val parts = url.pathSegments
+                    val name = parts.getOrNull(1)
+                    if (request.method == "GET" && url.scheme == "https" && url.authority == "preview.invalid" &&
+                        parts.size == 2 && parts[0] == "media" && name != null && isMediaName(name)
+                    ) {
+                        val stream = runCatching { File(store.media, name).inputStream() }.getOrNull()
+                        if (stream != null) return WebResourceResponse("image/png", null, stream)
+                    }
+                    return WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), null)
+                }
             }
         }
     }, modifier = Modifier.fillMaxWidth().height(230.dp), onReset = null, onRelease = { it.destroy() }, update = { web ->
         web.settings.useWideViewPort = wide
         web.settings.loadWithOverviewMode = wide
         val content = if (wide) html.replace("width=device-width", "width=1024") else html
-        web.loadDataWithBaseURL("file://${store.media.absolutePath}/", content, "text/html", "utf-8", null)
+        web.loadDataWithBaseURL(origin, content, "text/html", "utf-8", null)
     })
 }
 
