@@ -21,4 +21,4 @@ jobs:
              [ ! -x "${ANDROID_HOME}/build-tools/35.0.0/aapt2" ]; then
             "$sdkmanager" "platforms;android-35" "build-tools;35.0.0"
           fi
-      - run: ./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
+      - run: ./gradlew --no-daemon --info :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
