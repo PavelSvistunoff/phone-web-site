@@ -5,59 +5,20 @@ import android.content.Intent
 import android.os.IBinder
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.LinkProperties
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Handler
 import android.os.Looper
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import android.os.SystemClock
-import fi.iki.elonen.NanoHTTPD
-import java.io.File
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-
-class SiteServer(host: String, private val store: SiteStore) : NanoHTTPD(host, PORT) {
-    override fun serve(session: IHTTPSession): Response {
-        if (session.method != Method.GET && session.method != Method.HEAD) {
-            return newFixedLengthResponse(Response.Status.METHOD_NOT_ALLOWED, MIME_PLAINTEXT, "")
-        }
-        return try {
-            servePath(session.uri, session.method == Method.GET)
-        } catch (_: Exception) {
-            runCatching { store.record("", 500) }
-            newFixedLengthResponse(Response.Status.INTERNAL_ERROR, MIME_PLAINTEXT, "Помилка сервера")
-        }
-    }
-
-    private fun servePath(path: String, count: Boolean): Response {
-        val publication = store.publication()
-        publication.routes[path]?.let { id ->
-            val html = File(File(store.builds, publication.active), "$id.html").readText()
-            if (count) store.record(path, 200)
-            val body = if (SiteHtml.COUNTER in html) {
-                html.replace(SiteHtml.COUNTER, store.totalViews().toString())
-            } else html
-            return newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", body).apply {
-                addHeader("Cache-Control", "no-store")
-            }
-        }
-        val parts = path.split('/')
-        if (parts.size == 4 && parts[1] == "assets" && parts[2].isNotEmpty() &&
-            parts[2] in listOf(publication.active, publication.previous) &&
-            parts[3].matches(Regex("site\\.css|[a-f0-9-]+\\.png"))
-        ) {
-            val file = File(File(store.builds, parts[2]), parts[3])
-            if (file.isFile) {
-                return newFixedLengthResponse(Response.Status.OK, getMimeTypeForFile(file.name), file.inputStream(), file.length())
-            }
-        }
-        store.record("", 404)
-        return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain; charset=utf-8", "Сторінку не знайдено")
-    }
-
-    companion object { const val PORT = 8080 }
-}
 
 data class ServerState(val address: String = "", val started: Long = 0, val error: String = "", val tunnel: TunnelState = TunnelState(), val privateAddress: String = "")
 
@@ -74,6 +35,7 @@ class SiteService : Service() {
     private var tunnelJob: Job? = null
     private val networkManager by lazy { getSystemService(ConnectivityManager::class.java) }
     private val handler = Handler(Looper.getMainLooper())
+    private val refreshBindings = Runnable { if (server != null) updateBindings() }
     private val refreshNetwork = Runnable {
         if (server != null) {
             updateBindings()
@@ -83,12 +45,23 @@ class SiteService : Service() {
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) = refresh()
         override fun onLost(network: Network) = refresh()
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = scheduleRebind()
         private fun refresh() {
             handler.removeCallbacks(refreshNetwork)
             handler.postDelayed(refreshNetwork, 400)
         }
     }
+    private val wifiCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = scheduleRebind()
+        override fun onLost(network: Network) = scheduleRebind()
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = scheduleRebind()
+    }
     private val store by lazy { SiteStore.get(this) }
+
+    private fun scheduleRebind() {
+        handler.removeCallbacks(refreshBindings)
+        handler.postDelayed(refreshBindings, 400)
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -110,8 +83,12 @@ class SiteService : Service() {
             .build())
         try {
             if (server == null) {
-                server = SiteServer("127.0.0.1", store).apply { start() }
+                server = openServer("127.0.0.1")
                 networkManager.registerDefaultNetworkCallback(networkCallback)
+                networkManager.registerNetworkCallback(
+                    NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(),
+                    wifiCallback,
+                )
             }
             lanEnabled = intent?.getBooleanExtra(LAN, false) == true
             privateEnabled = intent?.getBooleanExtra(PRIVATE, false) == true
@@ -128,7 +105,7 @@ class SiteService : Service() {
     }
 
     private fun updateBindings() {
-        val lanHost = if (lanEnabled) address { it.name.startsWith("wlan") } else null
+        val lanHost = if (lanEnabled) wifiAddress() else null
         val privateHost = if (privateEnabled) address({ it.name.startsWith("tun") }, ::isTailnetAddress) else null
         if (lanHost != boundLanHost) {
             lanServer?.stop()
@@ -154,31 +131,48 @@ class SiteService : Service() {
         }
     }
 
-    private fun bind(host: String?): SiteServer? =
-        host?.let { runCatching { SiteServer(it, store).apply { start() } }.getOrNull() }
+    private fun bind(host: String?): SiteServer? = host?.let { runCatching { openServer(it) }.getOrNull() }
+
+    private fun openServer(host: String): SiteServer =
+        SiteServer(host, store.builds, store::publication, store::record, store::totalViews).apply {
+            try {
+                start()
+            } catch (error: Exception) {
+                stop()
+                throw error
+            }
+        }
 
     private fun restartTunnel() {
-        val previous = tunnelJob
-        previous?.cancel()
+        tunnelJob?.cancel()
         state.update { it.copy(tunnel = if (publicEnabled) TunnelState("Перепідключення ngrok") else TunnelState()) }
+        if (!publicEnabled) {
+            tunnelJob = null
+            return
+        }
         tunnelJob = scope.launch {
-            previous?.join()
-            if (!publicEnabled) return@launch
-            val token = withContext(Dispatchers.IO) { runCatching { TunnelToken(this@SiteService).read() }.getOrNull() }
-            if (token == null) {
-                state.update { it.copy(tunnel = TunnelState("Додайте токен ngrok")) }
-                return@launch
-            }
-            val currentJob = coroutineContext.job
-            runTunnel(token) { result ->
-                if (currentJob.isActive) state.update { it.copy(tunnel = result) }
+            // Keep ownership until the old native session has actually closed, even across service restarts.
+            tunnelMutex.withLock {
+                val token = withContext(Dispatchers.IO) {
+                    runCatching { TunnelToken(this@SiteService).read() }.getOrNull()
+                }
+                if (token == null) {
+                    state.update { it.copy(tunnel = TunnelState("Додайте токен ngrok")) }
+                    return@withLock
+                }
+                val currentJob = coroutineContext.job
+                runTunnel(token) { result ->
+                    if (currentJob.isActive) state.update { it.copy(tunnel = result) }
+                }
             }
         }
     }
 
     override fun onDestroy() {
+        handler.removeCallbacks(refreshBindings)
         handler.removeCallbacks(refreshNetwork)
         runCatching { networkManager.unregisterNetworkCallback(networkCallback) }
+        runCatching { networkManager.unregisterNetworkCallback(wifiCallback) }
         scope.cancel()
         privateServer?.stop()
         lanServer?.stop()
@@ -186,6 +180,20 @@ class SiteService : Service() {
         server = null
         state.value = ServerState(error = state.value.error)
         super.onDestroy()
+    }
+
+    private fun wifiAddress(): String? {
+        val addresses = networkManager.allNetworks
+            .filter { network ->
+                networkManager.getNetworkCapabilities(network)
+                    ?.let { it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                        !it.hasTransport(NetworkCapabilities.TRANSPORT_VPN) } == true
+            }
+            .flatMap { network -> networkManager.getLinkProperties(network)?.linkAddresses.orEmpty() }
+            .map { it.address }.filterIsInstance<Inet4Address>()
+            .filterNot { it.isLoopbackAddress || it.isLinkLocalAddress }
+            .mapNotNull { it.hostAddress }
+        return boundLanHost?.takeIf { it in addresses } ?: addresses.firstOrNull()
     }
 
     private fun url(host: String) = "http://$host:${SiteServer.PORT}"
@@ -201,10 +209,9 @@ class SiteService : Service() {
         const val PUBLIC = "public"
         const val PRIVATE = "private"
         const val RELOAD_TUNNEL = "reloadTunnel"
+        private val tunnelMutex = Mutex()
         private val state = MutableStateFlow(ServerState())
         val status = state.asStateFlow()
-
-        private fun address(filter: (NetworkInterface) -> Boolean): String? = address(filter) { true }
 
         private fun address(filter: (NetworkInterface) -> Boolean, allowed: (String) -> Boolean): String? =
             NetworkInterface.getNetworkInterfaces().toList()

@@ -48,7 +48,7 @@ object SiteHtml {
                 Kind.Contacts -> append("<ul>${block.text.lineSequence().filter(String::isNotBlank).joinToString("") { "<li>${escape(it)}</li>" }}</ul>")
                 Kind.Photo, Kind.Gallery -> {
                     append(if (block.kind == Kind.Gallery) "<div class=\"gallery\">" else "<div>")
-                    block.images.forEach { append("<img src=\"${assets}${escape(it)}\" alt=\"$text\">") }
+                    block.images.filter(::isMediaName).forEach { append("<img src=\"${assets}${escape(it)}\" alt=\"$text\">") }
                     append("</div>")
                 }
             }

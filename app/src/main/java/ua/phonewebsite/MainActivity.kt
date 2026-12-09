@@ -22,6 +22,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -50,7 +51,7 @@ private fun Website(store: SiteStore) {
     var publication by remember { mutableStateOf(Publication()) }
     val metrics by store.metrics.collectAsState(initial = emptyList())
     val draftSaveFailed by store.draftSaveFailed.collectAsState()
-    var tab by remember { mutableIntStateOf(0) }
+    var tab by rememberSaveable { mutableIntStateOf(0) }
     val access = remember { context.getSharedPreferences("access", android.content.Context.MODE_PRIVATE) }
     var lan by remember { mutableStateOf(access.getBoolean(SiteService.LAN, false)) }
     var public by remember { mutableStateOf(access.getBoolean(SiteService.PUBLIC, false)) }
@@ -63,9 +64,16 @@ private fun Website(store: SiteStore) {
     val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
 
     LaunchedEffect(store) {
-        draft = withContext(Dispatchers.IO) { store.draft() }
-        publication = withContext(Dispatchers.IO) { store.publication() }
-        loaded = true
+        try {
+            val documents = withContext(Dispatchers.IO) { store.draft() to store.publication() }
+            draft = documents.first
+            publication = documents.second
+            loaded = true
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            message = "Не вдалося відкрити дані сайту. Закрийте застосунок і спробуйте знову."
+        }
     }
 
     fun edit(next: Draft) {
@@ -99,11 +107,17 @@ private fun Website(store: SiteStore) {
     val service = Intent(context, SiteService::class.java)
 
     fun start(reloadTunnel: Boolean = false) {
-        context.startForegroundService(Intent(service)
-            .putExtra(SiteService.LAN, lan)
-            .putExtra(SiteService.PUBLIC, public)
-            .putExtra(SiteService.PRIVATE, privateAccess)
-            .putExtra(SiteService.RELOAD_TUNNEL, reloadTunnel))
+        try {
+            context.startForegroundService(Intent(service)
+                .putExtra(SiteService.LAN, lan)
+                .putExtra(SiteService.PUBLIC, public)
+                .putExtra(SiteService.PRIVATE, privateAccess)
+                .putExtra(SiteService.RELOAD_TUNNEL, reloadTunnel))
+        } catch (_: IllegalStateException) {
+            message = "Не вдалося запустити сервер. Відкрийте застосунок і спробуйте знову."
+        } catch (_: SecurityException) {
+            message = "Android не дозволив запустити сервер."
+        }
     }
     fun accessChanged(key: String, enabled: Boolean) {
         access.edit().putBoolean(key, enabled).apply()
@@ -123,7 +137,7 @@ private fun Website(store: SiteStore) {
                     if (message.isNotEmpty()) Text(message)
                     if (draftSaveFailed) Text("Не вдалося зберегти чернетку")
                     if (!loaded) {
-                        CircularProgressIndicator()
+                        if (message.isEmpty()) CircularProgressIndicator()
                     } else when (tab) {
                         0 -> {
                             Text("Сайт на телефоні", style = MaterialTheme.typography.headlineMedium)
@@ -176,7 +190,13 @@ private fun Website(store: SiteStore) {
                                     store.saveDraft(draft)
                                 }, enabled = undo.isNotEmpty()) { Text("Скасувати правку") }
                             }
-                            Editor(store, draft, ::edit)
+                            Editor(store, draft, ::edit) { target, image ->
+                                val updated = draft.attachPhoto(target, image)
+                                if (updated == null) false else {
+                                    edit(updated)
+                                    true
+                                }
+                            }
                         }
                         2 -> Analytics(metrics, status.started)
                     }

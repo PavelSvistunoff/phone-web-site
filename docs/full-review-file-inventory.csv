@@ -1,0 +1,34 @@
+path,review_method
+.gitattributes,repository and build inventory
+.github/workflows/android.yml,Android CI configuration review
+.gitignore,repository and build inventory
+AGENTS.md,"requirements, instructions, or documentation"
+LICENSE,repository and build inventory
+README.md,"requirements, instructions, or documentation"
+SPEC.md,"requirements, instructions, or documentation"
+app/build.gradle.kts,Android packaging and native loader review
+app/src/main/AndroidManifest.xml,Android manifest/resources review
+app/src/main/java/com/ngrok/Runtime.java,Android packaging and native loader review
+app/src/main/java/ua/phonewebsite/Draft.kt,source review; core paths exercised by JVM tests
+app/src/main/java/ua/phonewebsite/Editor.kt,source review; core paths exercised by JVM tests
+app/src/main/java/ua/phonewebsite/MainActivity.kt,source review; core paths exercised by JVM tests
+app/src/main/java/ua/phonewebsite/PublicTunnel.kt,source review; core paths exercised by JVM tests
+app/src/main/java/ua/phonewebsite/Publication.kt,source review; core paths exercised by JVM tests
+app/src/main/java/ua/phonewebsite/SiteHtml.kt,source review; core paths exercised by JVM tests
+app/src/main/java/ua/phonewebsite/SiteServer.kt,source review; core paths exercised by JVM tests
+app/src/main/java/ua/phonewebsite/SiteService.kt,source review; core paths exercised by JVM tests
+app/src/main/java/ua/phonewebsite/SiteStore.kt,source review; core paths exercised by JVM tests
+app/src/main/res/drawable/ic_site.xml,Android manifest/resources review
+app/src/main/res/xml/data_extraction_rules.xml,Android manifest/resources review
+app/src/test/java/ua/phonewebsite/DraftTest.kt,JVM regression suite
+app/src/test/java/ua/phonewebsite/PublicationTest.kt,JVM regression suite
+app/src/test/java/ua/phonewebsite/SiteHtmlTest.kt,JVM regression suite
+app/src/test/java/ua/phonewebsite/SiteServerTest.kt,JVM regression suite
+docs/full-review-2026-12-09.md,"requirements, instructions, or documentation"
+docs/full-review-file-inventory.csv,repository and build inventory
+gradle.properties,repository and build inventory
+gradle/wrapper/gradle-wrapper.jar,repository and build inventory
+gradle/wrapper/gradle-wrapper.properties,repository and build inventory
+gradlew,repository and build inventory
+gradlew.bat,repository and build inventory
+settings.gradle.kts,repository and build inventory
